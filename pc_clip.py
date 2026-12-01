@@ -46,6 +46,11 @@ def main():
     threading.Thread(target=heartbeat, daemon=True).start()
 
     try:
+        status(running=True, started=run_start, trigger=trigger, step="uploading waiting Shorts")
+        try:
+            agent.main([])  # upload what's already waiting first: clipping a long stream can take an hour+
+        except Exception as e:
+            log(f"pc: upload before clipping failed: {e}")
         for url in dict.fromkeys(jobs):
             sys.argv = ["auto_clip.py", "--trigger", trigger] + (["--url", url] if url else [])
             try:
