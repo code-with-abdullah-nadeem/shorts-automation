@@ -1,10 +1,9 @@
-"""Clipping on the PC (YouTube accepts downloads from the home connection, not from GitHub's servers).
+"""The PC's hourly run (Task Scheduler, via auto/pc_clip.ps1).
 
-Run hourly by Windows Task Scheduler (auto/pc_clip.ps1). GitHub Actions keeps doing uploads, YouTube
-status checks and the dashboard; this only finds, downloads, clips and renders, then merges the new
-Shorts into the shared queue in Vercel Blob.
-
-  python auto/pc_clip.py            dashboard requests first, otherwise look for new streams
+YouTube only accepts stream downloads from the home connection, and videos stay on this PC (nothing big goes
+to the cloud), so the PC: finds + clips new GTA 6 streams, uploads Shorts to YouTube (scheduled), and does
+"remove music" fixes. GitHub Actions keeps the dashboard and YouTube statuses up to date 24/7.
+Shared state (queue, history, requests) lives in Upstash Redis; see cloudstate.py.
 """
 import os, sys, threading
 from pathlib import Path
@@ -14,7 +13,7 @@ os.environ.setdefault("SHORTS_DATA", str(Path(__file__).resolve().parent.parent 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cloudstate  # noqa: E402
-from common import STATE, load, log, now, running  # noqa: E402
+from common import DATA, load, log, now, running, save  # noqa: E402
 
 
 def status(**kw):
@@ -30,31 +29,34 @@ def main():
         return
     cloudstate.pull_state()
     import auto_clip  # after pull: it reads config + cookies at import
+    import agent
     run_start = now()
-    initial = {k: dict(v) for k, v in load(STATE, {"streams": {}}).get("streams", {}).items()}
-    reqs = load(Path(os.environ["SHORTS_DATA"]) / cloudstate.REQUESTS, [])
+    req_file = DATA / cloudstate.REQUESTS
+    reqs = load(req_file, [])
     jobs = [r.get("url") for r in reqs] or [None]
-    status(running=True, started=run_start, trigger="dashboard" if reqs else "schedule", url=jobs[0], step="starting")
+    trigger = "dashboard" if reqs else "schedule"
+    status(running=True, started=run_start, trigger=trigger, url=jobs[0], step="starting")
 
-    # report the current step to the dashboard every few minutes while clipping
     stop = threading.Event()
 
-    def heartbeat():
+    def heartbeat():  # the dashboard shows what the PC is doing
         while not stop.wait(240):
             lock = load(auto_clip.LOCK, {})
-            status(running=True, started=run_start, trigger="dashboard" if reqs else "schedule",
-                   url=lock.get("url"), step=lock.get("step", "clipping"))
+            status(running=True, started=run_start, trigger=trigger, url=lock.get("url"), step=lock.get("step", "clipping"))
     threading.Thread(target=heartbeat, daemon=True).start()
 
-    done = []
     try:
-        for url in dict.fromkeys(jobs):  # de-duplicated, in order
-            sys.argv = ["auto_clip.py", "--trigger", "dashboard" if reqs else "schedule"] + (["--url", url] if url else [])
-            auto_clip.main()
-            done += [r["id"] for r in reqs if r.get("url") == url]
+        for url in dict.fromkeys(jobs):
+            sys.argv = ["auto_clip.py", "--trigger", trigger] + (["--url", url] if url else [])
+            try:
+                auto_clip.main()
+            finally:  # handled (even if it failed): don't repeat it every hour
+                save(req_file, [r for r in load(req_file, []) if r.get("url") != url])
+        status(running=True, started=run_start, trigger=trigger, step="uploading to YouTube")
+        agent.main([])  # uploads new Shorts, does PC-only fixes, refreshes the dashboard
     finally:
         stop.set()
-        cloudstate.push_clip_results(run_start, initial, done)
+        cloudstate.push_state()
         status(running=False, finished=now())
 
 

@@ -23,7 +23,8 @@ jobs:
       CLOUD_STATE: "1"
       SHORTS_DATA: ${{ github.workspace }}/data
       TZ: Asia/Karachi
-      BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+      KV_REST_API_URL: ${{ secrets.KV_REST_API_URL }}
+      KV_REST_API_TOKEN: ${{ secrets.KV_REST_API_TOKEN }}
       AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}
       DASHBOARD_URL: ${{ vars.DASHBOARD_URL }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -44,7 +45,6 @@ jobs:
           pip install -q "yt-dlp[default]==2026.10.26" yt-dlp-ejs==0.8.0 faster-whisper==1.2.1 ctranslate2==4.9.0 \
             opencv-python-headless==5.1.0.95 numpy==2.5.5 \
             google-api-python-client==2.202.0 google-auth==2.61.0 google-auth-oauthlib==1.5.0
-          npm install --no-save --silent @vercel/blob@2.8.2
           npm install -g --silent @anthropic-ai/claude-code@2.1.319
       - name: Restore state
         env:

@@ -20,7 +20,8 @@ jobs:
       CLOUD_STATE: "1"
       SHORTS_DATA: ${{ github.workspace }}/data
       TZ: Asia/Karachi
-      BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+      KV_REST_API_URL: ${{ secrets.KV_REST_API_URL }}
+      KV_REST_API_TOKEN: ${{ secrets.KV_REST_API_TOKEN }}
       AGENT_TOKEN: ${{ secrets.AGENT_TOKEN }}
       DASHBOARD_URL: ${{ vars.DASHBOARD_URL }}
       GH_TOKEN: ${{ github.token }}
@@ -32,7 +33,6 @@ jobs:
         run: |
           sudo apt-get update -q >/dev/null && sudo apt-get install -y -q ffmpeg >/dev/null
           pip install -q google-api-python-client==2.202.0 google-auth==2.61.0 google-auth-oauthlib==1.5.0 numpy==2.5.5
-          npm install --no-save --silent @vercel/blob@2.8.2
       - name: Restore state
         env:
           YT_CLIENT_SECRET_JSON: ${{ secrets.YT_CLIENT_SECRET_JSON }}

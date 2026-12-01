@@ -234,6 +234,12 @@ def apply_actions(queue, actions, yt_factory):
                 q.update(status="deleted", note=f"Deleted from YouTube ({q['yt_id']})", publish_at=None)
             except Exception as e:
                 q["error"] = f"delete failed: {e}"[:400]
+        elif act == "fix_music" and os.environ.get("GITHUB_ACTIONS"):  # needs the video file: the PC does it
+            f = DATA_AUTO / "pc_actions.json"
+            pending = load(f, [])
+            if not any(x.get("id") == q["id"] for x in pending):
+                save(f, pending + [{"id": q["id"], "action": "fix_music", "requested": now()}])
+            q["note"] = "Remove music requested; your PC does it on its next run"
         elif act == "fix_music":
             try:
                 fixed = remove_music(q, yt_factory if q.get("yt_id") else None)
@@ -446,11 +452,11 @@ def refresh_status(queue, yt):
     return queue
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--login", action="store_true")
     ap.add_argument("--no-upload", action="store_true")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     if a.login:
         youtube(interactive=True)
         print("Signed in. The agent can now run unattended.")
@@ -475,7 +481,12 @@ def main():
     resp = dashboard_call("/api/agent/sync", {"snapshot": snapshot(queue, {}), "phase": "start"})
     queue = apply_actions(queue, (resp or {}).get("actions"), get_yt)
     save_queue(queue)
-    if not a.no_upload and not auth_error:
+    if os.environ.get("GITHUB_ACTIONS") is None:  # the PC: run actions that need the video files
+        pc = load(DATA_AUTO / "pc_actions.json", [])
+        if pc:
+            queue = apply_actions(queue, pc, get_yt)
+            save(DATA_AUTO / "pc_actions.json", [])
+    if not a.no_upload and not auth_error and not os.environ.get("GITHUB_ACTIONS"):  # only the PC has the videos
         queue = upload_due(queue, get_yt())
     try:
         if not auth_error:

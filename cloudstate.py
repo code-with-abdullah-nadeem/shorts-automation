@@ -1,136 +1,120 @@
-"""State + video storage for GitHub Actions runs (each run starts with an empty disk).
+"""Shared state in Upstash Redis (free tier) for the PC and GitHub Actions runs. No videos are stored here:
+videos live only on the PC, which uploads them to YouTube itself.
 
-Only active when CLOUD_STATE=1 (set by the workflows). On the PC every function is a no-op.
-  pull_state()      start of a run: queue, history, schedule, YouTube sign-in
-  push_state()      end of a run: whatever changed, plus videos still waiting to upload
-  ensure_media(q)   download a Short's video right before it's uploaded or fixed
+Only active when CLOUD_STATE=1. Needs KV_REST_API_URL and KV_REST_API_TOKEN.
+  pull_state()     start of a run: queue, history, schedule, YouTube sign-in, PC requests
+  push_state()     end of a run: merges into the latest shared copy; only items THIS run changed overwrite
+  ensure_media(q)  the Short's video on this machine (only the PC has videos)
+Keys are "shorts:<relative path>", e.g. "shorts:auto/queue.json".
 """
-import os, subprocess, sys
+import json, os, sys, urllib.request
 from pathlib import Path
 
-from common import AUTO, DATA, DATA_AUTO, QUEUE, STATE, YT_DIR, load, save, log
+from common import DATA, QUEUE, STATE, load, save, log
 
 ON = os.environ.get("CLOUD_STATE") == "1"
 FILES = ["auto/queue.json", "auto/state.json", "auto/schedule.json", "youtube/token_agent.json",
-         "auto/clip_requests.json", "auto/clip_status.json"]
-KEEP_AFTER_PUBLIC_DAYS = 3
-
-
-def _node(*args):
-    r = subprocess.run(["node", str(AUTO / "blobsync.mjs"), *args], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"blob {args[0]} failed: {r.stderr.strip()[-300:]}")
-    return r.stdout.strip()
-
-
-def pull_state():
-    if not ON:
-        return
-    for rel in FILES:
-        _node("pull", rel, str(DATA / rel))
-    log("cloud: state pulled")
-
-
-def ensure_media(q):
-    """Make sure the Short's video is on this runner's disk. Returns its path (or None if lost)."""
-    f = DATA / q["file"]
-    if f.exists() or not ON:
-        return f if f.exists() else None
-    _node("pull", "media/" + q["file"], str(f))
-    return f if f.exists() else None
-
-
-def push_state():
-    if not ON:
-        return
-    from datetime import datetime, timedelta
-    queue = load(QUEUE, [])
-    now = datetime.now().astimezone()
-    changed = False
-    for q in queue:
-        f = DATA / q["file"]
-        public_since = (q.get("yt") or {}).get("publish_at") or q.get("publish_at")
-        old_public = ((q.get("yt") or {}).get("privacy") == "public" and public_since and
-                      datetime.fromisoformat(public_since.replace("Z", "+00:00")) < now - timedelta(days=KEEP_AFTER_PUBLIC_DAYS))
-        skipped_at = q.get("skipped_at")
-        old_skip = q["status"] == "skipped" and (not skipped_at or  # keep skipped videos 7 days so "Restore" works
-                   datetime.fromisoformat(skipped_at) < now - timedelta(days=7))
-        done = q["status"] in ("deleted", "replaced") or old_skip or old_public
-        if done and q.get("stored"):
-            _node("del", "media/" + q["file"])  # frees space in the 1 GB free store
-            q["stored"] = False
-            changed = True
-        elif not done and not q.get("stored") and f.exists():
-            _node("push", str(f), "media/" + q["file"])
-            q["stored"] = True
-            changed = True
-    # Shorts the PC added to the shared queue while this run was busy: keep them (never overwrite them away)
-    mine = {q["id"] for q in queue}
-    extra = [q for q in remote_json("auto/queue.json", []) if q["id"] not in mine]
-    if extra:
-        queue += extra
-        changed = True
-        log(f"cloud: kept {len(extra)} shorts added by the PC meanwhile")
-    if changed:
-        save(QUEUE, queue)
-    for rel in FILES:
-        _node("push", str(DATA / rel), rel)  # skipped automatically when the file didn't change
-    log("cloud: state pushed")
-
-
-# ---------- PC clipping (downloads only work from the home connection) ----------
+         "auto/clip_requests.json", "auto/clip_status.json", "auto/pc_actions.json"]
 REQUESTS = "auto/clip_requests.json"   # dashboard "check now" / "clip this link" -> picked up by the PC
 STATUS = "auto/clip_status.json"       # written by the PC while it clips -> shown on the dashboard
+PC_ACTIONS = "auto/pc_actions.json"    # dashboard actions that need the video file (remove music) -> PC
+PULLED = DATA / ".pulled"              # copies as they were at pull time (to see what this run changed)
+
+
+def _kv(*cmd):
+    req = urllib.request.Request(os.environ["KV_REST_API_URL"], data=json.dumps(cmd).encode(), method="POST",
+                                 headers={"Authorization": f"Bearer {os.environ['KV_REST_API_TOKEN']}",
+                                          "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read().decode())["result"]
+
+
+def kv_get(rel):
+    return _kv("GET", "shorts:" + rel)
+
+
+def kv_set(rel, text):
+    _kv("SET", "shorts:" + rel, text)
 
 
 def remote_json(rel, default=None):
-    """Fresh copy of a shared file, without touching the local one."""
-    tmp = DATA / (rel + ".remote")
-    tmp.unlink(missing_ok=True)
-    _node("pull", rel, str(tmp))
-    data = load(tmp, default)
-    tmp.unlink(missing_ok=True)
-    Path(str(tmp) + ".blobsha").unlink(missing_ok=True)
-    return data
+    v = kv_get(rel)
+    return json.loads(v) if v else default
 
 
 def put_json(rel, data):
     f = DATA / rel
     f.parent.mkdir(parents=True, exist_ok=True)
     save(f, data)
-    _node("push", str(f), rel)
+    kv_set(rel, f.read_text(encoding="utf-8"))
 
 
-def push_clip_results(run_start, initial_streams, done_request_ids):
-    """End of a PC clip run. GitHub keeps changing the shared queue (uploads, statuses) while the PC clips,
-    so merge: take the latest shared queue/history and add only what this run produced."""
-    local_q = load(QUEUE, [])
-    new = [q for q in local_q if q.get("created", "") >= run_start]
-    for q in new:  # videos first, so the queue never points at a missing file
-        f = DATA / q["file"]
-        if f.exists():
-            _node("push", str(f), "media/" + q["file"])
-            q["stored"] = True
-    remote_q = remote_json("auto/queue.json", [])
-    ids = {q["id"] for q in new}
-    merged = [q for q in remote_q if q["id"] not in ids] + new
-    save(QUEUE, merged)
-    _node("push", str(QUEUE), "auto/queue.json")
-
-    local_s = load(STATE, {"streams": {}, "runs": []})
-    remote_s = remote_json("auto/state.json", {"streams": {}, "runs": []})
-    for vid, s in local_s.get("streams", {}).items():
-        if s != initial_streams.get(vid):
-            remote_s.setdefault("streams", {})[vid] = s
-    remote_s["runs"] = (remote_s.get("runs", []) + [r for r in local_s.get("runs", []) if r.get("started", "") >= run_start])[-50:]
-    save(STATE, remote_s)
-    _node("push", str(STATE), "auto/state.json")
-
-    if done_request_ids:
-        reqs = remote_json(REQUESTS, [])
-        put_json(REQUESTS, [r for r in reqs if r.get("id") not in done_request_ids])
-    log(f"cloud: merged {len(new)} new shorts into the shared queue")
+def pull_state():
+    if not ON:
+        return
+    for rel in FILES:
+        v = kv_get(rel)
+        for base in (DATA, PULLED):
+            f = base / rel
+            if v is None:
+                f.unlink(missing_ok=True)
+            else:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(v, encoding="utf-8")
+    log("cloud: state pulled")
 
 
-if __name__ == "__main__":  # python cloudstate.py pull|push  (used by the workflows)
-    {"pull": pull_state, "push": push_state}[sys.argv[1]]()
+def ensure_media(q):
+    f = DATA / q["file"]
+    return f if f.exists() else None
+
+
+def _merge_list(rel, key="id"):
+    """Latest shared list + this run's own changes (new items, or items that differ from the pulled copy)."""
+    mine = load(DATA / rel, [])
+    before = {x[key]: x for x in load(PULLED / rel, [])}
+    changed = {x[key]: x for x in mine if before.get(x[key]) != x}
+    latest = remote_json(rel, [])
+    merged = [changed.pop(x[key], x) for x in latest] + list(changed.values())
+    return merged
+
+
+def push_state():
+    if not ON:
+        return
+    queue = _merge_list("auto/queue.json")
+    save(QUEUE, queue)
+    kv_set("auto/queue.json", QUEUE.read_text(encoding="utf-8"))
+
+    mine, before = load(STATE, {"streams": {}, "runs": []}), load(PULLED / "auto/state.json", {"streams": {}, "runs": []})
+    latest = remote_json("auto/state.json", {"streams": {}, "runs": []})
+    for vid, s in mine.get("streams", {}).items():
+        if before.get("streams", {}).get(vid) != s:
+            latest.setdefault("streams", {})[vid] = s
+    known = {json.dumps(r, sort_keys=True) for r in latest.get("runs", [])}
+    new_runs = [r for r in mine.get("runs", []) if json.dumps(r, sort_keys=True) not in known
+                and r not in before.get("runs", [])]
+    latest["runs"] = (latest.get("runs", []) + new_runs)[-50:]
+    save(STATE, latest)
+    kv_set("auto/state.json", STATE.read_text(encoding="utf-8"))
+
+    for rel in ("auto/schedule.json", "youtube/token_agent.json"):
+        f = DATA / rel
+        if f.exists() and f.read_text(encoding="utf-8") != ((PULLED / rel).read_text(encoding="utf-8") if (PULLED / rel).exists() else None):
+            kv_set(rel, f.read_text(encoding="utf-8"))
+    for rel in (REQUESTS, PC_ACTIONS):  # request lists: add what this run queued, drop what it handled
+        mine_l, before_l = load(DATA / rel, []), load(PULLED / rel, [])
+        added = [r for r in mine_l if r not in before_l]
+        handled = [r for r in before_l if r not in mine_l]
+        latest_l = [r for r in remote_json(rel, []) if r not in handled] + added
+        if added or handled:
+            put_json(rel, latest_l)
+    log("cloud: state pushed")
+
+
+if __name__ == "__main__":  # python cloudstate.py pull|push   |   put <key path> <local file>
+    if sys.argv[1] == "put":
+        kv_set(sys.argv[2], Path(sys.argv[3]).read_text(encoding="utf-8"))
+        print(f"stored {sys.argv[2]}")
+    else:
+        {"pull": pull_state, "push": push_state}[sys.argv[1]]()
