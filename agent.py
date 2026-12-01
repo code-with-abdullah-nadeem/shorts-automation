@@ -355,7 +355,7 @@ def upload_due(queue, yt):
     up = cfg.get("upload", {})
     ready = [q for q in queue if q["status"] == "ready"]
     ready.sort(key=lambda q: -(q.get("score") or 0))          # best first ...
-    ready.sort(key=lambda q: q.get("created", ""), reverse=True)  # ... from the newest stream (clips age fast)
+    ready.sort(key=lambda q: q.get("created", "")[:13], reverse=True)  # ... from the newest stream (same hour = same run)
     ready.sort(key=lambda q: not q.get("priority"))           # copyright fixes before everything
     todo = ready[: up.get("max_per_run", 4)]
     gen = slots(queue)
