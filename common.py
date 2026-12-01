@@ -54,7 +54,7 @@ def config():
 
 
 def secrets():
-    s = load(SECRETS, {})
+    s = load(SECRETS, None) or load(AUTO / "secrets.json", {})  # data folder first, then next to the code (PC)
     if os.environ.get("AGENT_TOKEN"):
         s["agent_token"] = os.environ["AGENT_TOKEN"]
     return s
